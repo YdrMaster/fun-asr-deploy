@@ -93,6 +93,26 @@ impl ServiceController {
         let _ = self.broadcast_tx.send(enabled);
     }
 
+    /// 释放麦克风设备。
+    pub fn release_audio(&self) -> Result<(), crate::Error> {
+        self._audio.stop()
+    }
+
+    /// 重新绑定麦克风设备（使用初始化时的 AudioConfig）。
+    pub fn rebind_audio(&self) -> Result<(), crate::Error> {
+        self._audio.rebind()
+    }
+
+    /// 暂停 ASR：保持麦克风采集，但不再把音频流发送到服务端。
+    pub fn pause_asr(&self) {
+        self._audio.pause();
+    }
+
+    /// 恢复 ASR：恢复音频流发送。
+    pub fn resume_asr(&self) {
+        self._audio.resume();
+    }
+
     /// 发送关闭信号并消耗自身，所有后台 task 自行结束。
     pub fn shutdown(self) {
         self.cancel.cancel();
