@@ -44,7 +44,7 @@ edition = "2024"
 
 [dependencies]
 fun-asr-client = { path = "fun-asr-client" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 env_logger = "0.11"
 log = "0.4"
 ```
@@ -78,11 +78,16 @@ pub mod controller;
 pub mod session;
 pub mod websocket;
 
+/** 启动时一次性预置的所有配置。 */
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 音频采集配置。
     pub audio: AudioConfig,
+    /// WebSocket 服务端地址，`None` 表示不连接。
     pub server_url: Option<String>,
+    /// 热词列表，逗号分隔。
     pub hotwords: Vec<String>,
+    /// 是否通过事件总线广播原始音频帧。
     pub audio_broadcast: bool,
 }
 
@@ -97,10 +102,14 @@ impl Default for Config {
     }
 }
 
+/** 音频采集参数。 */
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
+    /// 采样率（Hz）。
     pub sample_rate: u32,
+    /// 通道数。
     pub channels: u16,
+    /// 每帧音频的时长（毫秒）。
     pub chunk_duration_ms: u64,
 }
 
@@ -114,43 +123,68 @@ impl Default for AudioConfig {
     }
 }
 
+/** 统一事件总线，对外暴露的唯一直出接口。 */
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// WebSocket 连接建立。
     Connected,
+    /// WebSocket 连接断开。
     Disconnected,
+    /// 服务端返回的识别结果。
     Result(AsrResult),
+    /// 原始音频帧（仅在 `audio_broadcast` 开启时发送）。
     AudioFrame(AudioFrame),
+    /// 运行时错误。
     Error(Error),
 }
 
+/** 服务端返回的识别结果。 */
 #[derive(Debug, Clone, Default)]
 pub struct AsrResult {
+    /// 已锁定的句子列表。
     pub sentences: Vec<Sentence>,
+    /// 当前正在识别的部分文本。
     pub partial: String,
+    /// 部分文本的起始时间（毫秒）。
     pub partial_start_ms: u64,
+    /// 已处理音频的总时长（毫秒）。
     pub duration_ms: u64,
+    /// 是否为最终结果。
     pub is_final: bool,
 }
 
+/** 已锁定的一句话。 */
 #[derive(Debug, Clone, Default)]
 pub struct Sentence {
+    /// 起始时间（毫秒）。
     pub start_ms: u64,
+    /// 结束时间（毫秒）。
     pub end_ms: u64,
+    /// 说话人 ID，`None` 表示未识别。
     pub speaker: Option<u32>,
+    /// 文本内容。
     pub text: String,
 }
 
+/** 原始音频帧。 */
 #[derive(Debug, Clone)]
 pub struct AudioFrame {
+    /// 采样率（Hz）。
     pub sample_rate: u32,
+    /// PCM 数据（`Arc` 避免广播时的 deep copy）。
     pub data: Arc<[i16]>,
 }
 
+/** 客户端错误类型。 */
 #[derive(Debug, Clone)]
 pub enum Error {
+    /// WebSocket 连接或 I/O 错误。
     WebSocket(String),
+    /// 音频采集错误。
     Audio(String),
+    /// 协议解析错误。
     Protocol(String),
+    /// 配置错误。
     Config(String),
 }
 ```
@@ -318,12 +352,15 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+/** 麦克风音频采集器，启动后独立运行。 */
 pub struct AudioCapture {
     _stream: cpal::Stream,
+    /// 内部音频广播发送端。
     pub audio_tx: broadcast::Sender<crate::AudioFrame>,
 }
 
 impl AudioCapture {
+    /// 根据配置启动默认输入设备的音频流。
     pub fn new(config: &crate::AudioConfig) -> Result<Self, crate::Error> {
         let host = cpal::default_host();
         let device = host.default_input_device()
@@ -379,13 +416,13 @@ impl AudioCapture {
 }
 ```
 
-- [ ] **步骤 2：验证编译**
+- [ ] **步骤 2：运行测试验证通过**
 
 ```bash
-cd client && cargo check -p fun-asr-client
+cd client && cargo test -p fun-asr-client --lib websocket::tests
 ```
 
-预期：通过。
+预期：mock server 测试 PASS。
 
 - [ ] **步骤 3：Commit**
 
@@ -401,19 +438,74 @@ git commit -m "feat(audio): add AudioCapture with cpal integration"
 **文件：**
 - 创建：`client/fun-asr-client/src/websocket.rs`
 
-- [ ] **步骤 1：实现 WsConnection 封装**
+- [ ] **步骤 1：实现 WsConnection 封装（TDD）**
+
+先写测试（步骤1-2），再写实现（步骤3-4）：
 
 ```rust
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream};
 
+/// WebSocket 连接的底层流类型。
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// 异步连接到 WebSocket 服务端。
 pub async fn connect(url: &str) -> Result<WsStream, crate::Error> {
     let (ws_stream, _) = connect_async(url)
         .await
         .map_err(|e| crate::Error::WebSocket(format!("connect: {}", e)))?;
     Ok(ws_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use futures_util::{SinkExt, StreamExt};
+
+    /// 启动一个本地 mock WebSocket 服务端，返回监听地址和 handle。
+    async fn mock_server() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("ws://127.0.0.1:{}", port);
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut ws, _) = accept_async(stream).await.unwrap();
+            let mut received = Vec::new();
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Text(t)) => {
+                        received.push(t.clone());
+                        if t == "START" {
+                            ws.send(Message::Text(r#"{"event":"started"}"#.to_string())).await.unwrap();
+                        } else if t.starts_with("STOP") {
+                            ws.send(Message::Text(r#"{"event":"stopped"}"#.to_string())).await.unwrap();
+                            break;
+                        }
+                    }
+                    Ok(Message::Binary(b)) => {
+                        received.push(format!("[binary:{}]", b.len()));
+                    }
+                    _ => break,
+                }
+            }
+            received
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn test_connect_and_exchange() {
+        let (addr, server) = mock_server().await;
+        let mut ws = connect(&addr).await.unwrap();
+        ws.send(Message::Text("START".to_string())).await.unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        assert!(msg.to_text().unwrap().contains("started"));
+        ws.send(Message::Text("STOP".to_string())).await.unwrap();
+        let received = server.await.unwrap();
+        assert_eq!(received, vec!["START", "STOP"]);
+    }
 }
 ```
 
@@ -448,11 +540,15 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 
+/** 发送给 ws_send_task 的命令。 */
 pub enum WsSendCmd {
+    /// 发送一帧音频（binary WebSocket 消息）。
     Audio(crate::AudioFrame),
+    /// 发送文本命令（text WebSocket 消息）。
     Text(String),
 }
 
+/** WebSocket 发送 task，仅在连接期间存活。 */
 pub async fn ws_send_task(
     mut sink: futures_util::stream::SplitSink<crate::websocket::WsStream, Message>,
     mut audio_rx: broadcast::Receiver<crate::AudioFrame>,
@@ -499,6 +595,7 @@ pub async fn ws_send_task(
     }
 }
 
+/** WebSocket 接收 task，解析 JSON 结果并推入事件总线。 */
 pub async fn ws_recv_task(
     mut stream: futures_util::stream::SplitStream<crate::websocket::WsStream>,
     event_tx: broadcast::Sender<crate::Event>,
@@ -565,12 +662,16 @@ git commit -m "feat(session): add ws_send_task and ws_recv_task"
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+/** 重连退避间隔表（秒）：`1s → 5s → 10s → 30s → 60s`。 */
 const RETRY_DELAYS: [u64; 5] = [1, 5, 10, 30, 60];
 
+/** 控制命令。 */
 pub enum CtrlCmd {
+    /// 更新热词列表。
     SetHotwords(Vec<String>),
 }
 
+/** 连接管理 task，负责自动连接、失败重试和断开清理。 */
 pub async fn connection_manager(
     mut ctrl_rx: mpsc::UnboundedReceiver<CtrlCmd>,
     event_tx: broadcast::Sender<crate::Event>,
@@ -711,6 +812,7 @@ git commit -m "feat(session): add connection_manager with backoff retry"
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+/** 客户端公共 API，所有方法均为同步调用。 */
 pub struct ServiceController {
     cancel: CancellationToken,
     ctrl_tx: mpsc::UnboundedSender<crate::session::CtrlCmd>,
@@ -719,6 +821,9 @@ pub struct ServiceController {
 }
 
 impl ServiceController {
+    /// 启动音频采集并按 `config` 预置状态运行。
+    ///
+    /// 返回 controller 本身和统一事件接收端。
     pub fn new(config: crate::Config) -> Result<(Self, broadcast::Receiver<crate::Event>), crate::Error> {
         let (event_tx, event_rx) = broadcast::channel::<crate::Event>(256);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<crate::session::CtrlCmd>();
@@ -772,19 +877,19 @@ impl ServiceController {
         }, event_rx))
     }
 
-    pub fn set_server(&self, url: Option<String>) {
+    /// 设置/移除服务端地址。`Some(url)` 启动自动连接+失败重试；`None` 断开并停止重试。
         let _ = self.url_tx.send(url);
     }
 
-    pub fn set_hotwords(&self, hotwords: Vec<String>) {
+    /// 设置热词。连接前会在握手后自动发送；连接中立即发送。
         let _ = self.ctrl_tx.send(crate::session::CtrlCmd::SetHotwords(hotwords));
     }
 
-    pub fn set_audio_broadcast(&self, enabled: bool) {
+    /// 开关原始音频广播。`false` 时事件总线不再收到 `AudioFrame`。
         let _ = self.broadcast_tx.send(enabled);
     }
 
-    pub fn shutdown(self) {
+    /// 发送关闭信号并消耗自身，所有后台 task 自行结束。
         self.cancel.cancel();
     }
 }
@@ -817,33 +922,35 @@ git commit -m "feat(controller): add ServiceController with sync API"
 ```rust
 use fun_asr_client::{AudioConfig, Config, Event, ServiceController};
 
-#[tokio::main]
-async fn main() {
+fn main() {
     env_logger::init();
 
-    let config = Config {
-        audio: AudioConfig::default(),
-        server_url: Some("ws://localhost:10095".to_string()),
-        hotwords: vec![],
-        audio_broadcast: true,
-    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let config = Config {
+            audio: AudioConfig::default(),
+            server_url: Some("ws://localhost:10095".to_string()),
+            hotwords: vec![],
+            audio_broadcast: true,
+        };
 
-    let (controller, mut event_rx) = ServiceController::new(config).unwrap();
+        let (controller, mut event_rx) = ServiceController::new(config).unwrap();
 
-    let handle = tokio::spawn(async move {
-        loop {
-            match event_rx.recv().await {
-                Ok(event) => log::info!("{:?}", event),
-                Err(_) => break,
+        let handle = tokio::spawn(async move {
+            loop {
+                match event_rx.recv().await {
+                    Ok(event) => log::info!("{:?}", event),
+                    Err(_) => break,
+                }
             }
-        }
+        });
+
+        tokio::signal::ctrl_c().await.unwrap();
+        log::info!("shutting down...");
+        controller.shutdown();
+
+        let _ = handle.await;
     });
-
-    tokio::signal::ctrl_c().await.unwrap();
-    log::info!("shutting down...");
-    controller.shutdown();
-
-    let _ = handle.await;
 }
 ```
 
@@ -923,6 +1030,8 @@ git commit --allow-empty -m "test: e2e validation passed, lib API locked"
 | 规格覆盖度 | 第 1-5 节的所有需求都有对应任务：公共类型（任务1）、JSON解析（任务2）、音频采集（任务3）、WS封装（任务4）、send/recv task（任务5）、connection_manager+重连（任务6）、ServiceController（任务7）、bin crate（任务8）、验收标准（任务9） ✅ |
 | 占位符扫描 | 无"TODO"、"待定"、"后续实现"。`set_audio_broadcast` 在任务7中以 `watch::Sender<bool>` 完整实现，无 stub。 ✅ |
 | 类型一致性 | `parse_asr_result` 返回 `Result<AsrResult, Error>`，与 `Event::Result` / `Event::Error` 一致；`AudioFrame.data: Arc<[i16]>` 贯穿所有任务；`WsSendCmd` 在任务5和任务6中一致。 ✅ |
+| 文档注释 | 所有 pub 函数、类型、字段均添加了 `///` rustdoc 注释（任务1-8的代码块中已体现）。 ✅ |
+| 测试覆盖 | JSON 解析（任务2 TDD）、websocket connect（任务4 mock server）、纯逻辑函数均有测试；音频采集和 connection_manager 的集成测试在任务9 端到端验证中覆盖。 ✅ |
 
 ---
 
