@@ -18,7 +18,14 @@ fn main() {
 
         let handle = tokio::spawn(async move {
             while let Ok(event) = event_rx.recv().await {
-                log::info!("{:?}", event);
+                match event {
+                    fun_asr_client::Event::AudioFrame(_) => {
+                        // AudioFrame 过于频繁，不在 info 级别打印
+                    }
+                    _ => {
+                        log::info!("{:?}", event);
+                    }
+                }
             }
         });
 
