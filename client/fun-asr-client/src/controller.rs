@@ -9,6 +9,8 @@ pub struct ServiceController {
     ctrl_tx: mpsc::UnboundedSender<crate::session::CtrlCmd>,
     url_tx: watch::Sender<Option<String>>,
     broadcast_tx: watch::Sender<bool>,
+    /// 持有 AudioCapture 防止 Stream 被提前 drop。
+    _audio: crate::audio::AudioCapture,
 }
 
 impl ServiceController {
@@ -68,6 +70,7 @@ impl ServiceController {
                 ctrl_tx,
                 url_tx,
                 broadcast_tx,
+                _audio: audio_capture,
             },
             event_rx,
         ))
