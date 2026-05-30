@@ -5,6 +5,8 @@ pub mod controller;
 pub mod session;
 pub mod websocket;
 
+pub use controller::ServiceController;
+
 /// 启动时一次性预置的所有配置。
 #[derive(Debug, Clone)]
 pub struct Config {
