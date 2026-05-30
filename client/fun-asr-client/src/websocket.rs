@@ -1,7 +1,7 @@
 //! websocket 模块：WebSocket 连接的底层封装。
 
 use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 /// WebSocket 连接的底层流类型。
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -18,7 +18,7 @@ pub async fn connect(url: &str) -> Result<WsStream, crate::Error> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
     use futures_util::{SinkExt, StreamExt};
 
     /// 启动一个本地 mock WebSocket 服务端，返回监听地址和 handle。

@@ -1,6 +1,6 @@
 //! Fun-ASR-Nano 客户端日志打印 bin。
 
-use fun_asr_client::{AudioConfig, Config, Event, ServiceController};
+use fun_asr_client::{AudioConfig, Config, ServiceController};
 
 fn main() {
     env_logger::init();
