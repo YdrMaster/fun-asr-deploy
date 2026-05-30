@@ -1,6 +1,10 @@
 //! session 模块：协议解析、连接管理、WebSocket 收发 task。
 
 use serde::Deserialize;
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_util::sync::CancellationToken;
+use futures_util::{SinkExt, StreamExt};
 
 /// 服务端返回的原始 JSON 结构（字段可能缺失）。
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +46,98 @@ fn parse_asr_result(json: &str) -> Result<crate::AsrResult, crate::Error> {
         duration_ms: raw.duration_ms.unwrap_or(0),
         is_final: raw.is_final.unwrap_or(false),
     })
+}
+
+/// 发送给 ws_send_task 的命令。
+pub enum WsSendCmd {
+    /// 发送一帧音频（binary WebSocket 消息）。
+    Audio(crate::AudioFrame),
+    /// 发送文本命令（text WebSocket 消息）。
+    Text(String),
+}
+
+/// WebSocket 发送 task，仅在连接期间存活。
+pub async fn ws_send_task(
+    mut sink: futures_util::stream::SplitSink<crate::websocket::WsStream, Message>,
+    mut audio_rx: broadcast::Receiver<crate::AudioFrame>,
+    mut cmd_rx: mpsc::Receiver<WsSendCmd>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(WsSendCmd::Text(text)) => {
+                        if sink.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(WsSendCmd::Audio(frame)) => {
+                        let bytes: Vec<u8> = frame.data.iter()
+                            .flat_map(|&s| s.to_le_bytes())
+                            .collect();
+                        if sink.send(Message::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            result = audio_rx.recv() => {
+                match result {
+                    Ok(frame) => {
+                        let bytes: Vec<u8> = frame.data.iter()
+                            .flat_map(|&s| s.to_le_bytes())
+                            .collect();
+                        if sink.send(Message::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+/// WebSocket 接收 task，解析 JSON 结果并推入事件总线。
+pub async fn ws_recv_task(
+    mut stream: futures_util::stream::SplitStream<crate::websocket::WsStream>,
+    event_tx: broadcast::Sender<crate::Event>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.contains(r#""event":"stopped""#) {
+                            let _ = event_tx.send(crate::Event::Result(crate::AsrResult::default()));
+                            break;
+                        }
+                        if text.contains(r#""event":"started""#)
+                            || text.contains(r#""event":"hotwords_set""#)
+                        {
+                            continue;
+                        }
+                        if let Ok(result) = parse_asr_result(&text) {
+                            let _ = event_tx.send(crate::Event::Result(result));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(e)) => {
+                        let _ = event_tx.send(crate::Event::Error(
+                            crate::Error::WebSocket(e.to_string())
+                        ));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
