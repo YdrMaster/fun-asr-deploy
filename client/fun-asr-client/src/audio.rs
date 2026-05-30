@@ -22,7 +22,10 @@ impl AudioCapture {
             .default_input_device()
             .ok_or_else(|| crate::Error::Audio("no input device".to_string()))?;
 
-        let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
+        let device_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
         log::info!("Audio input device: {}", device_name);
 
         let supported_configs: Vec<_> = device
@@ -34,18 +37,7 @@ impl AudioCapture {
             return Err(crate::Error::Audio("no supported config".to_string()));
         }
 
-        for cfg in &supported_configs {
-            log::info!(
-                "  supported: {}-{} Hz, {} ch, format={:?}, buffer={:?}",
-                cfg.min_sample_rate().0,
-                cfg.max_sample_rate().0,
-                cfg.channels(),
-                cfg.sample_format(),
-                cfg.buffer_size()
-            );
-        }
-
-        let target_rate = cpal::SampleRate(config.sample_rate);
+        let target_rate = config.sample_rate;
 
         let chosen = supported_configs
             .iter()
@@ -69,9 +61,9 @@ impl AudioCapture {
                 chosen.max_sample_rate()
             };
 
-        let needs_resample = actual_rate.0 != config.sample_rate;
+        let needs_resample = actual_rate != config.sample_rate;
         let decimation = if needs_resample {
-            actual_rate.0 / config.sample_rate
+            actual_rate / config.sample_rate
         } else {
             1
         };
@@ -84,7 +76,7 @@ impl AudioCapture {
 
         log::info!(
             "Audio config: rate={} Hz (target={} Hz), channels={}, format={:?}, decimation={}",
-            actual_rate.0,
+            actual_rate,
             config.sample_rate,
             stream_config.channels,
             sample_format,
@@ -92,138 +84,31 @@ impl AudioCapture {
         );
 
         let (audio_tx, _) = broadcast::channel::<crate::AudioFrame>(64);
-        let audio_tx_clone = audio_tx.clone();
-
-        let err_fn = |err| log::error!("audio stream error: {}", err);
-        let target_rate_out = config.sample_rate;
 
         let stream = match sample_format {
-            cpal::SampleFormat::I16 => {
-                if decimation > 1 {
-                    device.build_input_stream(
-                        &stream_config,
-                        move |data: &[i16], _| {
-                            log::debug!(
-                                "cpal callback: {} samples @ {}Hz",
-                                data.len(),
-                                actual_rate.0
-                            );
-                            let downsampled: Vec<i16> = data
-                                .chunks(decimation as usize)
-                                .map(|chunk| {
-                                    let sum: i32 = chunk.iter().map(|&s| s as i32).sum();
-                                    (sum / chunk.len() as i32) as i16
-                                })
-                                .collect();
-                            let frame = crate::AudioFrame {
-                                sample_rate: target_rate_out,
-                                data: Arc::from(downsampled.into_boxed_slice()),
-                            };
-                            let _ = audio_tx_clone.send(frame);
-                        },
-                        err_fn,
-                        None,
-                    )
-                } else {
-                    device.build_input_stream(
-                        &stream_config,
-                        move |data: &[i16], _| {
-                            log::debug!(
-                                "cpal callback: {} samples @ {}Hz",
-                                data.len(),
-                                actual_rate.0
-                            );
-                            let frame = crate::AudioFrame {
-                                sample_rate: target_rate_out,
-                                data: Arc::from(data.to_vec().into_boxed_slice()),
-                            };
-                            let _ = audio_tx_clone.send(frame);
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-            }
-            cpal::SampleFormat::F32 => {
-                if decimation > 1 {
-                    device.build_input_stream(
-                        &stream_config,
-                        move |data: &[f32], _| {
-                            log::debug!(
-                                "cpal callback: {} samples @ {}Hz",
-                                data.len(),
-                                actual_rate.0
-                            );
-                            let downsampled: Vec<i16> = data
-                                .chunks(decimation as usize)
-                                .map(|chunk| {
-                                    let avg: f32 = chunk.iter().sum::<f32>() / chunk.len() as f32;
-                                    (avg * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32)
-                                        as i16
-                                })
-                                .collect();
-                            let frame = crate::AudioFrame {
-                                sample_rate: target_rate_out,
-                                data: Arc::from(downsampled.into_boxed_slice()),
-                            };
-                            let _ = audio_tx_clone.send(frame);
-                        },
-                        err_fn,
-                        None,
-                    )
-                } else {
-                    device.build_input_stream(
-                        &stream_config,
-                        move |data: &[f32], _| {
-                            log::debug!(
-                                "cpal callback: {} samples @ {}Hz",
-                                data.len(),
-                                actual_rate.0
-                            );
-                            let converted: Vec<i16> = data
-                                .iter()
-                                .map(|&s| {
-                                    (s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32)
-                                        as i16
-                                })
-                                .collect();
-                            let frame = crate::AudioFrame {
-                                sample_rate: target_rate_out,
-                                data: Arc::from(converted.into_boxed_slice()),
-                            };
-                            let _ = audio_tx_clone.send(frame);
-                        },
-                        err_fn,
-                        None,
-                    )
-                }
-            }
-            cpal::SampleFormat::U8 => device.build_input_stream(
+            cpal::SampleFormat::I16 => build_i16_stream(
+                &device,
                 &stream_config,
-                move |data: &[u8], _| {
-                    log::debug!(
-                        "cpal callback: {} samples @ {}Hz",
-                        data.len(),
-                        actual_rate.0
-                    );
-                    let downsampled: Vec<i16> = data
-                        .chunks(decimation as usize)
-                        .map(|chunk| {
-                            let avg: f32 =
-                                chunk.iter().map(|&s| (s as i16 - 128) as f32).sum::<f32>()
-                                    / chunk.len() as f32;
-                            (avg / 127.0 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32)
-                                as i16
-                        })
-                        .collect();
-                    let frame = crate::AudioFrame {
-                        sample_rate: target_rate_out,
-                        data: Arc::from(downsampled.into_boxed_slice()),
-                    };
-                    let _ = audio_tx_clone.send(frame);
-                },
-                err_fn,
-                None,
+                decimation,
+                actual_rate,
+                config.sample_rate,
+                audio_tx.clone(),
+            ),
+            cpal::SampleFormat::F32 => build_f32_stream(
+                &device,
+                &stream_config,
+                decimation,
+                actual_rate,
+                config.sample_rate,
+                audio_tx.clone(),
+            ),
+            cpal::SampleFormat::U8 => build_u8_stream(
+                &device,
+                &stream_config,
+                decimation,
+                actual_rate,
+                config.sample_rate,
+                audio_tx.clone(),
             ),
             other => {
                 return Err(crate::Error::Audio(format!(
@@ -241,8 +126,8 @@ impl AudioCapture {
         log::info!(
             "Audio stream started on '{}' at {} Hz (output {} Hz)",
             device_name,
-            actual_rate.0,
-            target_rate_out
+            actual_rate,
+            config.sample_rate
         );
 
         Ok(Self {
@@ -250,4 +135,134 @@ impl AudioCapture {
             audio_tx,
         })
     }
+}
+
+fn build_i16_stream(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    decimation: u32,
+    actual_rate: u32,
+    target_rate_out: u32,
+    audio_tx: broadcast::Sender<crate::AudioFrame>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let err_fn = |err| log::error!("audio stream error: {}", err);
+    if decimation > 1 {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[i16], _| {
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let downsampled: Vec<i16> = data
+                    .chunks(decimation as usize)
+                    .map(|chunk| {
+                        let sum: i32 = chunk.iter().map(|&s| s as i32).sum();
+                        (sum / chunk.len() as i32) as i16
+                    })
+                    .collect();
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(downsampled.into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    } else {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[i16], _| {
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(data.to_vec().into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    }
+}
+
+fn build_f32_stream(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    decimation: u32,
+    actual_rate: u32,
+    target_rate_out: u32,
+    audio_tx: broadcast::Sender<crate::AudioFrame>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let err_fn = |err| log::error!("audio stream error: {}", err);
+    if decimation > 1 {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[f32], _| {
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let downsampled: Vec<i16> = data
+                    .chunks(decimation as usize)
+                    .map(|chunk| {
+                        let avg: f32 = chunk.iter().sum::<f32>() / chunk.len() as f32;
+                        (avg * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                    })
+                    .collect();
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(downsampled.into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    } else {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[f32], _| {
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let converted: Vec<i16> = data
+                    .iter()
+                    .map(|&s| (s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+                    .collect();
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(converted.into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    }
+}
+
+fn build_u8_stream(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    decimation: u32,
+    actual_rate: u32,
+    target_rate_out: u32,
+    audio_tx: broadcast::Sender<crate::AudioFrame>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let err_fn = |err| log::error!("audio stream error: {}", err);
+    device.build_input_stream(
+        stream_config,
+        move |data: &[u8], _| {
+            log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+            let downsampled: Vec<i16> = data
+                .chunks(decimation as usize)
+                .map(|chunk| {
+                    let avg: f32 = chunk.iter().map(|&s| (s as i16 - 128) as f32).sum::<f32>()
+                        / chunk.len() as f32;
+                    (avg / 127.0 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                })
+                .collect();
+            let frame = crate::AudioFrame {
+                sample_rate: target_rate_out,
+                data: Arc::from(downsampled.into_boxed_slice()),
+            };
+            let _ = audio_tx.send(frame);
+        },
+        err_fn,
+        None,
+    )
 }

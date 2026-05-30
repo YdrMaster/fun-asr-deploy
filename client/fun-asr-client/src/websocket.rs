@@ -29,19 +29,19 @@ mod tests {
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
-            let mut received = Vec::new();
+            let mut received: Vec<String> = Vec::new();
             while let Some(msg) = ws.next().await {
                 match msg {
                     Ok(Message::Text(t)) => {
-                        received.push(t.clone());
+                        received.push(t.to_string());
                         if t == "START" {
-                            ws.send(Message::Text(r#"{"event":"started"}"#.to_string()))
-                                .await
-                                .unwrap();
+                            let _ = ws
+                                .send(Message::Text(r#"{"event":"started"}"#.into()))
+                                .await;
                         } else if t.starts_with("STOP") {
-                            ws.send(Message::Text(r#"{"event":"stopped"}"#.to_string()))
-                                .await
-                                .unwrap();
+                            let _ = ws
+                                .send(Message::Text(r#"{"event":"stopped"}"#.into()))
+                                .await;
                             break;
                         }
                     }
@@ -56,18 +56,67 @@ mod tests {
         (addr, handle)
     }
 
-    #[test]
-    fn test_connect_and_exchange() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let (addr, server) = mock_server().await;
-            let mut ws = connect(&addr).await.unwrap();
-            ws.send(Message::Text("START".to_string())).await.unwrap();
-            let msg = ws.next().await.unwrap().unwrap();
-            assert!(msg.to_text().unwrap().contains("started"));
-            ws.send(Message::Text("STOP".to_string())).await.unwrap();
-            let received = server.await.unwrap();
-            assert_eq!(received, vec!["START", "STOP"]);
-        });
+    #[tokio::test]
+    async fn test_connect_and_exchange() {
+        let (addr, server) = mock_server().await;
+        let mut ws = connect(&addr).await.unwrap();
+        ws.send(Message::Text("START".into())).await.unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        assert!(msg.to_text().unwrap().contains("started"));
+        ws.send(Message::Text("STOP".into())).await.unwrap();
+        let received = server.await.unwrap();
+        assert_eq!(received, vec!["START", "STOP"]);
+    }
+
+    /// 验证 ServiceController 能连接到 mock server，并在 shutdown 后正确断开。
+    #[tokio::test]
+    async fn test_connect_shutdown_cycle() {
+        let (addr, server) = mock_server().await;
+
+        let config = crate::Config {
+            audio: crate::AudioConfig::default(),
+            server_url: Some(addr),
+            hotwords: vec![],
+            audio_broadcast: false,
+        };
+
+        let (controller, mut event_rx) = match crate::ServiceController::new(config) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Skipping test: no audio device: {:?}", e);
+                return;
+            }
+        };
+
+        // 等待 Connected
+        let event = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(event, crate::Event::Connected),
+            "expected Connected, got {:?}",
+            event
+        );
+
+        // shutdown
+        controller.shutdown();
+
+        // 等待 Disconnected
+        let event = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(event, crate::Event::Disconnected),
+            "expected Disconnected, got {:?}",
+            event
+        );
+
+        let received = server.await.unwrap();
+        assert!(
+            received.contains(&"START".to_string()),
+            "expected START in received: {:?}",
+            received
+        );
+        assert!(
+            received.contains(&"STOP".to_string()),
+            "expected STOP in received: {:?}",
+            received
+        );
     }
 }

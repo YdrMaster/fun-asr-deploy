@@ -1,12 +1,18 @@
 [workspace]
 
+[workspace.dependencies]
+fun-asr-client.path = "fun-asr-client"
+tokio = "1.52"
+log = "0.4"
+
 [package]
 name = "client"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
+authors = ["YdrMaster <yangderui.ydr@antgroup.com>"]
 
 [dependencies]
-fun-asr-client = { path = "fun-asr-client" }
-tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+fun-asr-client.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+log.workspace = true
 env_logger = "0.11"
-log = "0.4"

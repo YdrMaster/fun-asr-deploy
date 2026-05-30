@@ -77,13 +77,13 @@ pub async fn ws_send_task(
                 if let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         WsSendCmd::Text(text) => {
-                            let _ = sink.send(Message::Text(text)).await;
+                            let _ = sink.send(Message::Text(text.into())).await;
                         }
                         WsSendCmd::Audio(frame) => {
                             let bytes: Vec<u8> = frame.data.iter()
                                 .flat_map(|&s| s.to_le_bytes())
                                 .collect();
-                            let _ = sink.send(Message::Binary(bytes)).await;
+                            let _ = sink.send(Message::Binary(bytes.into())).await;
                         }
                     }
                 }
@@ -92,7 +92,7 @@ pub async fn ws_send_task(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(WsSendCmd::Text(text)) => {
-                        if sink.send(Message::Text(text.clone())).await.is_err() {
+                        if sink.send(Message::Text(text.clone().into())).await.is_err() {
                             break;
                         }
                         if text == "STOP" {
@@ -103,7 +103,7 @@ pub async fn ws_send_task(
                         let bytes: Vec<u8> = frame.data.iter()
                             .flat_map(|&s| s.to_le_bytes())
                             .collect();
-                        if sink.send(Message::Binary(bytes)).await.is_err() {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
                         }
                     }
@@ -116,7 +116,7 @@ pub async fn ws_send_task(
                         let bytes: Vec<u8> = frame.data.iter()
                             .flat_map(|&s| s.to_le_bytes())
                             .collect();
-                        if sink.send(Message::Binary(bytes)).await.is_err() {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
                         }
                     }
