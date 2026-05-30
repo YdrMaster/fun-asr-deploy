@@ -19,6 +19,9 @@ impl AudioCapture {
             .default_input_device()
             .ok_or_else(|| crate::Error::Audio("no input device".to_string()))?;
 
+        let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
+        log::info!("Audio input device: {}", device_name);
+
         let mut supported_configs = device
             .supported_input_configs()
             .map_err(|e| crate::Error::Audio(format!("supported configs: {}", e)))?;
@@ -29,6 +32,15 @@ impl AudioCapture {
         let sample_format = supported_config.sample_format();
         let config: cpal::StreamConfig = supported_config.with_max_sample_rate().config();
         let sample_rate = config.sample_rate.0;
+        let channels = config.channels;
+
+        log::info!(
+            "Audio config: sample_rate={} Hz, channels={}, format={:?}, buffer_size={:?}",
+            sample_rate,
+            channels,
+            sample_format,
+            config.buffer_size
+        );
 
         let (audio_tx, _) = broadcast::channel::<crate::AudioFrame>(64);
         let audio_tx_clone = audio_tx.clone();
@@ -39,6 +51,7 @@ impl AudioCapture {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
+                    log::debug!("cpal callback: {} samples", data.len());
                     let frame = crate::AudioFrame {
                         sample_rate,
                         data: Arc::from(data.to_vec().into_boxed_slice()),
@@ -51,6 +64,7 @@ impl AudioCapture {
             _ => device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
+                    log::debug!("cpal callback: {} samples", data.len());
                     let converted: Vec<i16> = data
                         .iter()
                         .map(|&s| {
@@ -72,6 +86,8 @@ impl AudioCapture {
         stream
             .play()
             .map_err(|e| crate::Error::Audio(format!("play stream: {}", e)))?;
+
+        log::info!("Audio stream started on '{}'", device_name);
 
         Ok(Self {
             _stream: stream,
