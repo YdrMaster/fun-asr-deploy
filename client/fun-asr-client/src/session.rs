@@ -5,6 +5,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::watch;
+use tokio::time::{sleep, Duration};
 
 /// 服务端返回的原始 JSON 结构（字段可能缺失）。
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +139,127 @@ pub async fn ws_recv_task(
                 }
             }
         }
+    }
+}
+
+/// 重连退避间隔表（秒）：`1s → 5s → 10s → 30s → 60s`。
+const RETRY_DELAYS: [u64; 5] = [1, 5, 10, 30, 60];
+
+/// 控制命令。
+pub enum CtrlCmd {
+    /// 更新热词列表。
+    SetHotwords(Vec<String>),
+}
+
+/// 连接管理 task，负责自动连接、失败重试和断开清理。
+pub async fn connection_manager(
+    mut ctrl_rx: mpsc::UnboundedReceiver<CtrlCmd>,
+    event_tx: broadcast::Sender<crate::Event>,
+    internal_audio_tx: broadcast::Sender<crate::AudioFrame>,
+    mut url_rx: watch::Receiver<Option<String>>,
+    cancel: CancellationToken,
+) {
+    let mut current_url = url_rx.borrow().clone();
+    let mut hotwords: Vec<String> = Vec::new();
+    let mut retry_index = 0usize;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = url_rx.changed() => {
+                current_url = url_rx.borrow().clone();
+                retry_index = 0;
+            }
+            cmd = ctrl_rx.recv() => {
+                match cmd {
+                    Some(CtrlCmd::SetHotwords(hw)) => hotwords = hw,
+                    None => break,
+                }
+            }
+        }
+
+        let Some(url) = current_url.clone() else {
+            continue;
+        };
+
+        match crate::websocket::connect(&url).await {
+            Ok(ws_stream) => {
+                retry_index = 0;
+                let _ = event_tx.send(crate::Event::Connected);
+
+                let (sink, stream) = ws_stream.split();
+                let child_cancel = cancel.child_token();
+                let ws_send_cancel = child_cancel.child_token();
+                let ws_recv_cancel = child_cancel.child_token();
+
+                let (cmd_tx, cmd_rx) = mpsc::channel::<WsSendCmd>(32);
+                let audio_rx = internal_audio_tx.subscribe();
+
+                let mut send_handle = tokio::spawn(ws_send_task(
+                    sink, audio_rx, cmd_rx, ws_send_cancel
+                ));
+                let mut recv_handle = tokio::spawn(ws_recv_task(
+                    stream, event_tx.clone(), ws_recv_cancel
+                ));
+
+                let _ = cmd_tx.send(WsSendCmd::Text("START".to_string())).await;
+                if !hotwords.is_empty() {
+                    let text = format!("HOTWORDS:{}", hotwords.join(","));
+                    let _ = cmd_tx.send(WsSendCmd::Text(text)).await;
+                }
+
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = url_rx.changed() => {
+                            let new_url = url_rx.borrow().clone();
+                            if new_url.as_ref() != Some(&url) {
+                                current_url = new_url;
+                                break;
+                            }
+                        }
+                        cmd = ctrl_rx.recv() => {
+                            match cmd {
+                                Some(CtrlCmd::SetHotwords(hw)) => {
+                                    hotwords = hw;
+                                    let text = format!("HOTWORDS:{}", hotwords.join(","));
+                                    let _ = cmd_tx.send(WsSendCmd::Text(text)).await;
+                                }
+                                None => {
+                                    current_url = None;
+                                    break;
+                                }
+                            }
+                        }
+                        _ = &mut recv_handle => break,
+                        _ = &mut send_handle => break,
+                    }
+                }
+
+                let _ = cmd_tx.send(WsSendCmd::Text("STOP".to_string())).await;
+                sleep(Duration::from_millis(500)).await;
+                child_cancel.cancel();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2), send_handle
+                ).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2), recv_handle
+                ).await;
+
+                let _ = event_tx.send(crate::Event::Disconnected);
+            }
+            Err(e) => {
+                let _ = event_tx.send(crate::Event::Error(e));
+            }
+        }
+
+        if current_url.is_none() {
+            continue;
+        }
+
+        let delay = RETRY_DELAYS[retry_index.min(RETRY_DELAYS.len() - 1)];
+        retry_index = (retry_index + 1).min(RETRY_DELAYS.len() - 1);
+        sleep(Duration::from_secs(delay)).await;
     }
 }
 
