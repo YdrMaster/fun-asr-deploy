@@ -93,8 +93,8 @@ impl ServiceController {
         let _ = self.broadcast_tx.send(enabled);
     }
 
-    /// 释放麦克风设备。
-    pub fn release_audio(&self) -> Result<(), crate::Error> {
+    /// 停止麦克风采集，释放底层音频流。
+    pub fn stop_audio(&self) -> Result<(), crate::Error> {
         self._audio.stop()
     }
 
