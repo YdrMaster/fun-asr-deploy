@@ -32,13 +32,17 @@ impl AudioCapture {
     }
 
     fn start(&self) -> Result<(), crate::Error> {
-        let mut stream_guard = self.stream.lock().map_err(|_| {
-            crate::Error::Audio("stream lock poisoned".to_string())
-        })?;
-        if stream_guard.is_some() {
-            return Ok(());
-        }
+        // 先检查是否已有 stream（短暂持锁）
+        {
+            let stream_guard = self.stream.lock().map_err(|_| {
+                crate::Error::Audio("stream lock poisoned".to_string())
+            })?;
+            if stream_guard.is_some() {
+                return Ok(());
+            }
+        } // 锁在这里释放
 
+        // --- 以下所有耗时操作都在无锁状态下进行 ---
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -119,6 +123,10 @@ impl AudioCapture {
             device_name, actual_rate, self.config.sample_rate
         );
 
+        // --- 快速持锁赋值 ---
+        let mut stream_guard = self.stream.lock().map_err(|_| {
+            crate::Error::Audio("stream lock poisoned".to_string())
+        })?;
         *stream_guard = Some(new_stream);
         Ok(())
     }
@@ -128,25 +136,28 @@ impl AudioCapture {
         let mut stream = self.stream.lock().map_err(|_| {
             crate::Error::Audio("stream lock poisoned".to_string())
         })?;
-        *stream = None;
+        let _old = stream.take();
+        drop(stream); // 显式释放锁
+        drop(_old);   // 在锁外 drop Stream
         log::info!("Audio stream stopped");
         Ok(())
     }
 
     /// 重新启动麦克风采集（使用初始化时的配置）。
     pub fn rebind(&self) -> Result<(), crate::Error> {
+        self.stop()?;
         self.start()
     }
 
     /// 暂停向后端发送音频。麦克风继续采集，数据在回调里直接丢弃。
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::Relaxed);
+        self.paused.store(true, Ordering::Release);
         log::info!("Audio transmission paused");
     }
 
     /// 恢复向后端发送音频。
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Release);
         log::info!("Audio transmission resumed");
     }
 
@@ -157,7 +168,7 @@ impl AudioCapture {
 
     /// 当前是否处于暂停状态。
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Acquire)
     }
 }
 
@@ -175,7 +186,7 @@ fn build_i16_stream(
         device.build_input_stream(
             stream_config,
             move |data: &[i16], _| {
-                if paused.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Acquire) {
                     return;
                 }
                 log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
@@ -199,7 +210,7 @@ fn build_i16_stream(
         device.build_input_stream(
             stream_config,
             move |data: &[i16], _| {
-                if paused.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Acquire) {
                     return;
                 }
                 log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
@@ -229,7 +240,7 @@ fn build_f32_stream(
         device.build_input_stream(
             stream_config,
             move |data: &[f32], _| {
-                if paused.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Acquire) {
                     return;
                 }
                 log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
@@ -253,7 +264,7 @@ fn build_f32_stream(
         device.build_input_stream(
             stream_config,
             move |data: &[f32], _| {
-                if paused.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Acquire) {
                     return;
                 }
                 log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
@@ -283,30 +294,57 @@ fn build_u8_stream(
     paused: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let err_fn = |err| log::error!("audio stream error: {}", err);
-    device.build_input_stream(
-        stream_config,
-        move |data: &[u8], _| {
-            if paused.load(Ordering::Relaxed) {
-                return;
-            }
-            log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
-            let downsampled: Vec<i16> = data
-                .chunks(decimation as usize)
-                .map(|chunk| {
-                    let avg: f32 = chunk.iter().map(|&s| (s as i16 - 128) as f32).sum::<f32>()
-                        / chunk.len() as f32;
-                    (avg / 127.0 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
-                })
-                .collect();
-            let frame = crate::AudioFrame {
-                sample_rate: target_rate_out,
-                data: Arc::from(downsampled.into_boxed_slice()),
-            };
-            let _ = audio_tx.send(frame);
-        },
-        err_fn,
-        None,
-    )
+    if decimation > 1 {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[u8], _| {
+                if paused.load(Ordering::Acquire) {
+                    return;
+                }
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let downsampled: Vec<i16> = data
+                    .chunks(decimation as usize)
+                    .map(|chunk| {
+                        let avg: f32 = chunk.iter().map(|&s| (s as i16 - 128) as f32).sum::<f32>()
+                            / chunk.len() as f32;
+                        ((avg / 128.0) * i16::MAX as f32)
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                    })
+                    .collect();
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(downsampled.into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    } else {
+        device.build_input_stream(
+            stream_config,
+            move |data: &[u8], _| {
+                if paused.load(Ordering::Acquire) {
+                    return;
+                }
+                log::debug!("cpal callback: {} samples @ {}Hz", data.len(), actual_rate);
+                let converted: Vec<i16> = data
+                    .iter()
+                    .map(|&s| {
+                        ((s as i16 - 128) as f32 / 128.0 * i16::MAX as f32)
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                    })
+                    .collect();
+                let frame = crate::AudioFrame {
+                    sample_rate: target_rate_out,
+                    data: Arc::from(converted.into_boxed_slice()),
+                };
+                let _ = audio_tx.send(frame);
+            },
+            err_fn,
+            None,
+        )
+    }
 }
 
 #[cfg(test)]
