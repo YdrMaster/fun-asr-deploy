@@ -81,6 +81,12 @@ impl AudioCapture {
         } else {
             chosen.max_sample_rate()
         };
+        if actual_rate < self.config.sample_rate {
+            return Err(crate::Error::Audio(format!(
+                "device max sample rate {} Hz below target {} Hz",
+                actual_rate, self.config.sample_rate
+            )));
+        }
         let needs_resample = actual_rate != self.config.sample_rate;
         let decimation = if needs_resample { actual_rate / self.config.sample_rate } else { 1 };
         let stream_config = cpal::StreamConfig {
@@ -127,6 +133,11 @@ impl AudioCapture {
         let mut stream_guard = self.stream.lock().map_err(|_| {
             crate::Error::Audio("stream lock poisoned".to_string())
         })?;
+        if stream_guard.is_some() {
+            // 已经有其他线程创建了 stream，丢弃我们创建的
+            drop(new_stream);
+            return Ok(());
+        }
         *stream_guard = Some(new_stream);
         Ok(())
     }
