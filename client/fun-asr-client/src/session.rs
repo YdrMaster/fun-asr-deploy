@@ -67,11 +67,30 @@ pub async fn ws_send_task(
 ) {
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => {
+                // drain pending STOP command before break
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        WsSendCmd::Text(text) => {
+                            let _ = sink.send(Message::Text(text)).await;
+                        }
+                        WsSendCmd::Audio(frame) => {
+                            let bytes: Vec<u8> = frame.data.iter()
+                                .flat_map(|&s| s.to_le_bytes())
+                                .collect();
+                            let _ = sink.send(Message::Binary(bytes)).await;
+                        }
+                    }
+                }
+                break;
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(WsSendCmd::Text(text)) => {
-                        if sink.send(Message::Text(text)).await.is_err() {
+                        if sink.send(Message::Text(text.clone())).await.is_err() {
+                            break;
+                        }
+                        if text == "STOP" {
                             break;
                         }
                     }
