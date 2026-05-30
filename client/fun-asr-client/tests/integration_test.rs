@@ -18,10 +18,12 @@ async fn mock_server() -> (String, tokio::task::JoinHandle<Vec<String>>) {
                 Ok(Message::Text(t)) => {
                     received.push(t.clone());
                     if t == "START" {
-                        let _ = ws.send(Message::Text(r#"{"event":"started"}"#.to_string()))
+                        let _ = ws
+                            .send(Message::Text(r#"{"event":"started"}"#.to_string()))
                             .await;
                     } else if t.starts_with("STOP") {
-                        let _ = ws.send(Message::Text(r#"{"event":"stopped"}"#.to_string()))
+                        let _ = ws
+                            .send(Message::Text(r#"{"event":"stopped"}"#.to_string()))
                             .await;
                         break;
                     }

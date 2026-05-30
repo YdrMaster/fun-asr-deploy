@@ -8,7 +8,7 @@ pub mod websocket;
 pub use controller::ServiceController;
 
 /// 启动时一次性预置的所有配置。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Config {
     /// 音频采集配置。
     pub audio: AudioConfig,
@@ -18,17 +18,6 @@ pub struct Config {
     pub hotwords: Vec<String>,
     /// 是否通过事件总线广播原始音频帧。
     pub audio_broadcast: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            audio: AudioConfig::default(),
-            server_url: None,
-            hotwords: Vec::new(),
-            audio_broadcast: false,
-        }
-    }
 }
 
 /// 音频采集参数。

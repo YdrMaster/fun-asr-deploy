@@ -1,7 +1,7 @@
 //! websocket 模块：WebSocket 连接的底层封装。
 
 use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 /// WebSocket 连接的底层流类型。
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -17,9 +17,9 @@ pub async fn connect(url: &str) -> Result<WsStream, crate::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
-    use futures_util::{SinkExt, StreamExt};
 
     /// 启动一个本地 mock WebSocket 服务端，返回监听地址和 handle。
     async fn mock_server() -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -35,9 +35,13 @@ mod tests {
                     Ok(Message::Text(t)) => {
                         received.push(t.clone());
                         if t == "START" {
-                            ws.send(Message::Text(r#"{"event":"started"}"#.to_string())).await.unwrap();
+                            ws.send(Message::Text(r#"{"event":"started"}"#.to_string()))
+                                .await
+                                .unwrap();
                         } else if t.starts_with("STOP") {
-                            ws.send(Message::Text(r#"{"event":"stopped"}"#.to_string())).await.unwrap();
+                            ws.send(Message::Text(r#"{"event":"stopped"}"#.to_string()))
+                                .await
+                                .unwrap();
                             break;
                         }
                     }

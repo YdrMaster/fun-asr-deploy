@@ -17,11 +17,8 @@ fn main() {
         let (controller, mut event_rx) = ServiceController::new(config).unwrap();
 
         let handle = tokio::spawn(async move {
-            loop {
-                match event_rx.recv().await {
-                    Ok(event) => log::info!("{:?}", event),
-                    Err(_) => break,
-                }
+            while let Ok(event) = event_rx.recv().await {
+                log::info!("{:?}", event);
             }
         });
 

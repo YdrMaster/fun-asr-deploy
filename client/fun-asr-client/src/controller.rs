@@ -15,7 +15,9 @@ impl ServiceController {
     /// 启动音频采集并按 `config` 预置状态运行。
     ///
     /// 返回 controller 本身和统一事件接收端。
-    pub fn new(config: crate::Config) -> Result<(Self, broadcast::Receiver<crate::Event>), crate::Error> {
+    pub fn new(
+        config: crate::Config,
+    ) -> Result<(Self, broadcast::Receiver<crate::Event>), crate::Error> {
         let (event_tx, event_rx) = broadcast::channel::<crate::Event>(256);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<crate::session::CtrlCmd>();
         let (url_tx, url_rx) = watch::channel(config.server_url.clone());
@@ -60,12 +62,15 @@ impl ServiceController {
             let _ = ctrl_tx.send(crate::session::CtrlCmd::SetHotwords(config.hotwords));
         }
 
-        Ok((Self {
-            cancel,
-            ctrl_tx,
-            url_tx,
-            broadcast_tx,
-        }, event_rx))
+        Ok((
+            Self {
+                cancel,
+                ctrl_tx,
+                url_tx,
+                broadcast_tx,
+            },
+            event_rx,
+        ))
     }
 
     /// 设置/移除服务端地址。`Some(url)` 启动自动连接+失败重试；`None` 断开并停止重试。
@@ -75,7 +80,9 @@ impl ServiceController {
 
     /// 设置热词。连接前会在握手后自动发送；连接中立即发送。
     pub fn set_hotwords(&self, hotwords: Vec<String>) {
-        let _ = self.ctrl_tx.send(crate::session::CtrlCmd::SetHotwords(hotwords));
+        let _ = self
+            .ctrl_tx
+            .send(crate::session::CtrlCmd::SetHotwords(hotwords));
     }
 
     /// 开关原始音频广播。`false` 时事件总线不再收到 `AudioFrame`。

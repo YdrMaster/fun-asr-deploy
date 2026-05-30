@@ -1,12 +1,12 @@
 //! session 模块：协议解析、连接管理、WebSocket 收发 task。
 
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use tokio::sync::watch;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Duration, sleep};
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
-use futures_util::{SinkExt, StreamExt};
-use tokio::sync::watch;
-use tokio::time::{sleep, Duration};
 
 /// 服务端返回的原始 JSON 结构（字段可能缺失）。
 #[derive(Debug, Clone, Deserialize)]
@@ -37,12 +37,17 @@ fn parse_asr_result(json: &str) -> Result<crate::AsrResult, crate::Error> {
     let raw: RawAsrResult = serde_json::from_str(json)
         .map_err(|e| crate::Error::Protocol(format!("json parse: {}", e)))?;
     Ok(crate::AsrResult {
-        sentences: raw.sentences.unwrap_or_default().into_iter().map(|s| crate::Sentence {
-            start_ms: s.start.unwrap_or(0),
-            end_ms: s.end.unwrap_or(0),
-            speaker: s.spk.filter(|&x| x >= 0).map(|x| x as u32),
-            text: s.text,
-        }).collect(),
+        sentences: raw
+            .sentences
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| crate::Sentence {
+                start_ms: s.start.unwrap_or(0),
+                end_ms: s.end.unwrap_or(0),
+                speaker: s.spk.filter(|&x| x >= 0).map(|x| x as u32),
+                text: s.text,
+            })
+            .collect(),
         partial: raw.partial.unwrap_or_default(),
         partial_start_ms: raw.partial_start_ms.unwrap_or(0),
         duration_ms: raw.duration_ms.unwrap_or(0),
@@ -214,12 +219,10 @@ pub async fn connection_manager(
                 let (cmd_tx, cmd_rx) = mpsc::channel::<WsSendCmd>(32);
                 let audio_rx = internal_audio_tx.subscribe();
 
-                let mut send_handle = tokio::spawn(ws_send_task(
-                    sink, audio_rx, cmd_rx, ws_send_cancel
-                ));
-                let mut recv_handle = tokio::spawn(ws_recv_task(
-                    stream, event_tx.clone(), ws_recv_cancel
-                ));
+                let mut send_handle =
+                    tokio::spawn(ws_send_task(sink, audio_rx, cmd_rx, ws_send_cancel));
+                let mut recv_handle =
+                    tokio::spawn(ws_recv_task(stream, event_tx.clone(), ws_recv_cancel));
 
                 let _ = cmd_tx.send(WsSendCmd::Text("START".to_string())).await;
                 if !hotwords.is_empty() {
@@ -258,12 +261,8 @@ pub async fn connection_manager(
                 let _ = cmd_tx.send(WsSendCmd::Text("STOP".to_string())).await;
                 sleep(Duration::from_millis(500)).await;
                 child_cancel.cancel();
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2), send_handle
-                ).await;
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2), recv_handle
-                ).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), send_handle).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), recv_handle).await;
 
                 let _ = event_tx.send(crate::Event::Disconnected);
             }
